@@ -7,7 +7,7 @@ namespace Lab1Api.Repositories;
 
 internal class StudioRepository : GenericRepository<Studio, int>, IStudioRepository
 {
-    public StudioRepository(AppDbContext context) : base(context)
+    public StudioRepository(AppDbContext context, ILogger<StudioRepository> logger) : base(context, logger)
     {
     }
 
@@ -17,8 +17,6 @@ internal class StudioRepository : GenericRepository<Studio, int>, IStudioReposit
     public Task<List<Studio>> FindByIdsAsync(IEnumerable<int> ids)
     {
         var idList = ids.ToList();
-        return _context.Studios
-            .Where(s => idList.Contains(s.Id))
-            .ToListAsync();
+        return _context.Studios.Where(s => idList.Contains(s.Id)).ToListAsync();
     }
 }

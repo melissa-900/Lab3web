@@ -1,7 +1,10 @@
 ﻿using Lab1Api.Dtos;
 using Lab1Api.Entities;
+using Lab1Api.Options;
 using Lab1Api.Repositories.Contracts;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Options;
 
 namespace Lab1Api.Controllers;
 
@@ -10,18 +13,29 @@ namespace Lab1Api.Controllers;
 [Produces("application/json")]
 public class GamesController : ControllerBase
 {
+    private const string GamesAllCacheKey = "games_all";
+
     private readonly IGameRepository _gameRepository;
     private readonly IStudioRepository _studioRepository;
     private readonly ITagRepository _tagRepository;
+    private readonly IMemoryCache _cache;
+    private readonly GameCatalogOptions _options;
+    private readonly ILogger<GamesController> _logger;
 
     public GamesController(
         IGameRepository gameRepository,
         IStudioRepository studioRepository,
-        ITagRepository tagRepository)
+        ITagRepository tagRepository,
+        IMemoryCache cache,
+        IOptionsSnapshot<GameCatalogOptions> options,
+        ILogger<GamesController> logger)
     {
         _gameRepository = gameRepository;
         _studioRepository = studioRepository;
         _tagRepository = tagRepository;
+        _cache = cache;
+        _options = options.Value;
+        _logger = logger;
     }
 
     // GET: api/games
@@ -29,8 +43,28 @@ public class GamesController : ControllerBase
     [ProducesResponseType<IEnumerable<GameOutputDto>>(StatusCodes.Status200OK)]
     public async Task<ActionResult<IEnumerable<GameOutputDto>>> GetAll()
     {
-        var games = await _gameRepository.GetAllWithDetailsAsync();
-        return Ok(games.Select(g => g.ToOutputDto()));
+        if (!_cache.TryGetValue(GamesAllCacheKey, out List<GameOutputDto>? games))
+        {
+            _logger.LogInformation("Cache MISS for {CacheKey}.", GamesAllCacheKey);
+            var entities = await _gameRepository.GetAllWithDetailsAsync();
+            games = entities.Select(g => g.ToOutputDto()).ToList();
+
+            _cache.Set(GamesAllCacheKey, games, TimeSpan.FromSeconds(_options.CacheExpirationSeconds));
+            Response.Headers["X-Cache"] = "MISS";
+        }
+        else
+        {
+            _logger.LogInformation("Cache HIT for {CacheKey}.", GamesAllCacheKey);
+            Response.Headers["X-Cache"] = "HIT";
+        }
+
+        // Apply user-facing configuration rules
+        IEnumerable<GameOutputDto> result = games!.Where(g => g.Rating >= _options.MinGameRating);
+        result = _options.SortGamesByRatingDesc
+            ? result.OrderByDescending(g => g.Rating)
+            : result.OrderBy(g => g.Id);
+
+        return Ok(result);
     }
 
     // GET: api/games/1
@@ -39,11 +73,26 @@ public class GamesController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<ActionResult<GameOutputDto>> GetById(int id)
     {
-        var game = await _gameRepository.FindByIdWithDetailsAsync(id);
-        if (game is null)
-            return NotFound($"Game with ID {id} was not found.");
+        var cacheKey = $"game_{id}";
 
-        return Ok(game.ToOutputDto());
+        if (!_cache.TryGetValue(cacheKey, out GameOutputDto? game))
+        {
+            _logger.LogInformation("Cache MISS for {CacheKey}.", cacheKey);
+            var entity = await _gameRepository.FindByIdWithDetailsAsync(id);
+            if (entity is null)
+                return NotFound($"Game with ID {id} was not found.");
+
+            game = entity.ToOutputDto();
+            _cache.Set(cacheKey, game, TimeSpan.FromSeconds(_options.CacheExpirationSeconds));
+            Response.Headers["X-Cache"] = "MISS";
+        }
+        else
+        {
+            _logger.LogInformation("Cache HIT for {CacheKey}.", cacheKey);
+            Response.Headers["X-Cache"] = "HIT";
+        }
+
+        return Ok(game);
     }
 
     // POST: api/games
@@ -73,6 +122,8 @@ public class GamesController : ControllerBase
         };
 
         await _gameRepository.AddAsync(game);
+        _cache.Remove(GamesAllCacheKey);
+
         return CreatedAtAction(nameof(GetById), new { id = game.Id }, game.ToOutputDto());
     }
 
@@ -108,15 +159,27 @@ public class GamesController : ControllerBase
         game.Tags.AddRange(tags);
 
         await _gameRepository.UpdateAsync(game);
+        _cache.Remove(GamesAllCacheKey);
+        _cache.Remove($"game_{id}");
+
         return Ok(game.ToOutputDto());
     }
 
     // DELETE: api/games
     [HttpDelete]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<IActionResult> DeleteAll()
     {
+        if (!_options.AllowBulkDelete)
+        {
+            _logger.LogWarning("DELETE /api/games blocked by configuration (AllowBulkDelete = false).");
+            return StatusCode(StatusCodes.Status403Forbidden, "Bulk delete is disabled in configuration.");
+        }
+
         await _gameRepository.DeleteAllAsync();
+        _cache.Remove(GamesAllCacheKey);
+
         return NoContent();
     }
 
@@ -131,6 +194,9 @@ public class GamesController : ControllerBase
             return NotFound($"Game with ID {id} was not found.");
 
         await _gameRepository.DeleteAsync(game);
+        _cache.Remove(GamesAllCacheKey);
+        _cache.Remove($"game_{id}");
+
         return NoContent();
     }
 

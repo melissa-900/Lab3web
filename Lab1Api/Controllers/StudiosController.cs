@@ -1,7 +1,10 @@
 ﻿using Lab1Api.Dtos;
 using Lab1Api.Entities;
+using Lab1Api.Options;
 using Lab1Api.Repositories.Contracts;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Options;
 
 namespace Lab1Api.Controllers;
 
@@ -10,13 +13,26 @@ namespace Lab1Api.Controllers;
 [Produces("application/json")]
 public class StudiosController : ControllerBase
 {
+    private const string StudiosAllCacheKey = "studios_all";
+
     private readonly IStudioRepository _studioRepository;
     private readonly IGameRepository _gameRepository;
+    private readonly IMemoryCache _cache;
+    private readonly GameCatalogOptions _options;
+    private readonly ILogger<StudiosController> _logger;
 
-    public StudiosController(IStudioRepository studioRepository, IGameRepository gameRepository)
+    public StudiosController(
+        IStudioRepository studioRepository,
+        IGameRepository gameRepository,
+        IMemoryCache cache,
+        IOptionsSnapshot<GameCatalogOptions> options,
+        ILogger<StudiosController> logger)
     {
         _studioRepository = studioRepository;
         _gameRepository = gameRepository;
+        _cache = cache;
+        _options = options.Value;
+        _logger = logger;
     }
 
     // GET: api/studios
@@ -24,8 +40,22 @@ public class StudiosController : ControllerBase
     [ProducesResponseType<IEnumerable<StudioOutputDto>>(StatusCodes.Status200OK)]
     public async Task<ActionResult<IEnumerable<StudioOutputDto>>> GetAll()
     {
-        var studios = await _studioRepository.GetAllAsync();
-        return Ok(studios.Select(s => s.ToOutputDto()));
+        if (!_cache.TryGetValue(StudiosAllCacheKey, out List<StudioOutputDto>? studios))
+        {
+            _logger.LogInformation("Cache MISS for {CacheKey}.", StudiosAllCacheKey);
+            var entities = await _studioRepository.GetAllAsync();
+            studios = entities.Select(s => s.ToOutputDto()).ToList();
+
+            _cache.Set(StudiosAllCacheKey, studios, TimeSpan.FromSeconds(_options.CacheExpirationSeconds));
+            Response.Headers["X-Cache"] = "MISS";
+        }
+        else
+        {
+            _logger.LogInformation("Cache HIT for {CacheKey}.", StudiosAllCacheKey);
+            Response.Headers["X-Cache"] = "HIT";
+        }
+
+        return Ok(studios);
     }
 
     // GET: api/studios/1
@@ -34,11 +64,26 @@ public class StudiosController : ControllerBase
     [ProducesResponseType(StatusCodes.Status404NotFound)]
     public async Task<ActionResult<StudioOutputDto>> GetById(int id)
     {
-        var studio = await _studioRepository.FindByIdAsync(id);
-        if (studio is null)
-            return NotFound($"Studio with ID {id} was not found.");
+        var cacheKey = $"studio_{id}";
 
-        return Ok(studio.ToOutputDto());
+        if (!_cache.TryGetValue(cacheKey, out StudioOutputDto? studio))
+        {
+            _logger.LogInformation("Cache MISS for {CacheKey}.", cacheKey);
+            var entity = await _studioRepository.FindByIdAsync(id);
+            if (entity is null)
+                return NotFound($"Studio with ID {id} was not found.");
+
+            studio = entity.ToOutputDto();
+            _cache.Set(cacheKey, studio, TimeSpan.FromSeconds(_options.CacheExpirationSeconds));
+            Response.Headers["X-Cache"] = "MISS";
+        }
+        else
+        {
+            _logger.LogInformation("Cache HIT for {CacheKey}.", cacheKey);
+            Response.Headers["X-Cache"] = "HIT";
+        }
+
+        return Ok(studio);
     }
 
     // POST: api/studios
@@ -55,6 +100,8 @@ public class StudiosController : ControllerBase
         };
 
         await _studioRepository.AddAsync(studio);
+        _cache.Remove(StudiosAllCacheKey);
+
         return CreatedAtAction(nameof(GetById), new { id = studio.Id }, studio.ToOutputDto());
     }
 
@@ -74,15 +121,28 @@ public class StudiosController : ControllerBase
         studio.FoundedYear = dto.FoundedYear;
 
         await _studioRepository.UpdateAsync(studio);
+        _cache.Remove(StudiosAllCacheKey);
+        _cache.Remove($"studio_{id}");
+
         return Ok(studio.ToOutputDto());
     }
 
     // DELETE: api/studios
     [HttpDelete]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType(StatusCodes.Status403Forbidden)]
     public async Task<IActionResult> DeleteAll()
     {
+        if (!_options.AllowBulkDelete)
+        {
+            _logger.LogWarning("DELETE /api/studios blocked by configuration (AllowBulkDelete = false).");
+            return StatusCode(StatusCodes.Status403Forbidden, "Bulk delete is disabled in configuration.");
+        }
+
         await _studioRepository.DeleteAllAsync();
+        _cache.Remove(StudiosAllCacheKey);
+        _cache.Remove("games_all");
+
         return NoContent();
     }
 
@@ -97,6 +157,10 @@ public class StudiosController : ControllerBase
             return NotFound($"Studio with ID {id} was not found.");
 
         await _studioRepository.DeleteAsync(studio);
+        _cache.Remove(StudiosAllCacheKey);
+        _cache.Remove($"studio_{id}");
+        _cache.Remove("games_all");
+
         return NoContent();
     }
 

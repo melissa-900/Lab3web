@@ -7,7 +7,7 @@ namespace Lab1Api.Repositories;
 
 internal class TagRepository : GenericRepository<Tag, int>, ITagRepository
 {
-    public TagRepository(AppDbContext context) : base(context)
+    public TagRepository(AppDbContext context, ILogger<TagRepository> logger) : base(context, logger)
     {
     }
 
@@ -25,8 +25,6 @@ internal class TagRepository : GenericRepository<Tag, int>, ITagRepository
     public Task<List<Tag>> FindByIdsAsync(IEnumerable<int> ids)
     {
         var idList = ids.ToList();
-        return _context.Tags
-            .Where(t => idList.Contains(t.Id))
-            .ToListAsync();
+        return _context.Tags.Where(t => idList.Contains(t.Id)).ToListAsync();
     }
 }
